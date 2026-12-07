@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 from ctranslate2 import get_cuda_device_count
 from faster_whisper import WhisperModel
+from huggingface_hub.errors import LocalEntryNotFoundError
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
@@ -147,8 +148,16 @@ def load_model() -> WhisperModel:
         )
 
     print(f"[model] loading {MODEL_NAME} ({DEVICE}/{COMPUTE_TYPE}) ...", flush=True)
+    options = {"device": DEVICE, "compute_type": COMPUTE_TYPE}
     try:
-        MODEL = WhisperModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE_TYPE)
+        # A cached model needs no network: the hub's HEAD check can stall for minutes.
+        MODEL = WhisperModel(MODEL_NAME, local_files_only=True, **options)
+    except LocalEntryNotFoundError:
+        print("[model] not cached, downloading ...", flush=True)
+        try:
+            MODEL = WhisperModel(MODEL_NAME, **options)
+        except Exception as error:  # noqa: BLE001 - every refusal is user-facing
+            raise SystemExit(f"[device] {describe_failure(error)}") from error
     except Exception as error:  # noqa: BLE001 - every refusal is user-facing
         raise SystemExit(f"[device] {describe_failure(error)}") from error
     print("[model] ready", flush=True)
@@ -211,21 +220,37 @@ class TranscriptWriter:
     clock_written: bool = False
 
     @classmethod
-    def create(cls, title: str, source: str, language: str | None = None) -> TranscriptWriter:
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
+    def create(
+        cls,
+        title: str,
+        source: str,
+        language: str | None = None,
+        course: str = "",
+    ) -> TranscriptWriter:
         safe_title = " ".join(title.split()) or "Lecture"
+        safe_course = " ".join(course.split())
+        if safe_course.casefold() == safe_title.casefold():
+            safe_course = ""  # the same name twice says less than once
         safe_source = " ".join(source.split()) or "unknown"
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        path = OUT_DIR / f"{stamp}_{slugify(safe_title)}.md"
+        # One folder per lecture: transcripts/<course>/<video>/<start>.md
+        folder = OUT_DIR / slugify(safe_title)
+        if safe_course:
+            folder = OUT_DIR / slugify(safe_course) / slugify(safe_title)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{stamp}.md"
         # Two starts inside one second would otherwise truncate the first transcript.
         suffix = 2
         while path.exists():
-            path = OUT_DIR / f"{stamp}_{slugify(safe_title)}-{suffix}.md"
+            path = folder / f"{stamp}-{suffix}.md"
             suffix += 1
         writer = cls(path)
+        header = f"# {safe_title}\n\n"
+        if safe_course:
+            header += f"Course: {safe_course}\n"
         path.write_text(
-            f"# {safe_title}\n\n"
-            f"Source: {safe_source}\n"
+            header
+            + f"Source: {safe_source}\n"
             f"Started {writer.started_at.isoformat(timespec='seconds')}\n"
             f"Language: {language or 'auto'} (model {MODEL_NAME}, device {DEVICE}/{COMPUTE_TYPE})\n",
             encoding="utf-8",
@@ -562,6 +587,7 @@ async def handle_client(websocket) -> None:
                                 data.get("title", "Lecture"),
                                 data.get("url", ""),
                                 language,
+                                data.get("course", ""),
                             ),
                             session_id=session_id,
                             language=language,

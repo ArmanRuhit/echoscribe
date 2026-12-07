@@ -9,6 +9,7 @@ let reconnectTimer = null;
 let reconnectDelay = 1000;
 let sessionId = "";
 let sessionTitle = "";
+let sessionCourse = "";
 let sessionUrl = "";
 let sessionLanguage = "en";
 let sessionModel = "";
@@ -26,7 +27,7 @@ function sendPanel(message) {
     void chrome.runtime.sendMessage({ target: "panel", ...message }).catch(() => {});
 }
 
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.target !== "offscreen") return;
 
     if (message.type === "START") {
@@ -35,14 +36,18 @@ chrome.runtime.onMessage.addListener((message) => {
         });
     } else if (message.type === "STOP") {
         void stop();
+    } else if (message.type === "INFO") {
+        // Offscreen documents only get chrome.runtime, so the panel asks here.
+        sendResponse({ title: sessionTitle, course: sessionCourse });
     } else if (message.type === "VIDEO_CLOCK") {
         sendClock(message);
     }
 });
 
-async function start({ streamId, title, url, language }) {
+async function start({ streamId, title, course, url, language }) {
     sessionId = crypto.randomUUID();
     sessionTitle = title;
+    sessionCourse = course || "";
     sessionUrl = url;
     sessionLanguage = language || "en";
     sessionModel = "";
@@ -110,6 +115,7 @@ function connectSocket() {
                 type: "start",
                 sessionId,
                 title: sessionTitle,
+                course: sessionCourse,
                 url: sessionUrl,
                 sampleRate: 16000,
                 language: sessionLanguage
@@ -148,6 +154,7 @@ function connectSocket() {
                 type: "STATUS",
                 state: "recording",
                 title: sessionTitle,
+                course: sessionCourse,
                 language: sessionLanguage,
                 model: sessionModel,
                 device: sessionDevice,
@@ -204,6 +211,7 @@ function scheduleReconnect() {
         type: "STATUS",
         state: "reconnecting",
         title: sessionTitle,
+        course: sessionCourse,
         language: sessionLanguage,
         model: sessionModel,
         device: sessionDevice,

@@ -27,16 +27,62 @@
             font: 14px/1.45 system-ui, "Noto Sans Devanagari", "Nirmala UI", sans-serif;
         }
 
+        #bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
         #language-row {
             display: flex;
             align-items: center;
             gap: 8px;
+            margin-right: auto;
             font-size: 12px;
         }
 
         #language {
             font: inherit;
             padding: 2px 4px;
+        }
+
+        #toggle {
+            font: inherit;
+            font-size: 13px;
+            min-width: 72px;
+            padding: 4px 10px;
+        }
+
+        #reset {
+            font: inherit;
+            font-size: 13px;
+            padding: 4px 10px;
+        }
+
+        #meta {
+            display: grid;
+            gap: 2px;
+            font-size: 12px;
+        }
+
+        #meta p {
+            display: flex;
+            gap: 6px;
+            margin: 0;
+        }
+
+        /* display:flex above beats the browser's [hidden] rule. */
+        #meta p[hidden] {
+            display: none;
+        }
+
+        #meta .label {
+            min-width: 44px;
+            opacity: 0.6;
+        }
+
+        #meta .value {
+            overflow-wrap: anywhere;
         }
 
         h1 {
@@ -85,16 +131,24 @@
 </head>
 <body>
     <h1>EchoScribe</h1>
-    <label id="language-row">
-        Language
-        <select id="language">
-            <option value="en" selected>English</option>
-            <option value="hi">Hindi</option>
-        </select>
-    </label>
+    <div id="bar">
+        <label id="language-row">
+            Language
+            <select id="language">
+                <option value="en" selected>English</option>
+                <option value="hi">Hindi</option>
+            </select>
+        </label>
+        <button id="toggle" type="button">Start</button>
+        <button id="reset" type="button" disabled>Reset</button>
+    </div>
     <p id="status">Idle</p>
+    <div id="meta">
+        <p id="course-row" hidden><span class="label">Course</span><span id="course" class="value"></span></p>
+        <p id="video-row" hidden><span class="label">Video</span><span id="video" class="value"></span></p>
+    </div>
     <div id="transcript" role="log" aria-live="polite">
-        <p class="empty">Start a lecture, then click the EchoScribe icon.</p>
+        <p class="empty">Play a lecture in this tab, then press Start.</p>
     </div>
     <script src="sidepanel.js"></script>
 </body>

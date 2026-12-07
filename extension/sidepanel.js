@@ -1,10 +1,17 @@
 const statusEl = document.querySelector("#status");
 const transcriptEl = document.querySelector("#transcript");
 const languageEl = document.querySelector("#language");
+const toggleEl = document.querySelector("#toggle");
+const resetEl = document.querySelector("#reset");
+const courseRow = document.querySelector("#course-row");
+const videoRow = document.querySelector("#video-row");
+const courseEl = document.querySelector("#course");
+const videoEl = document.querySelector("#video");
 let emptyEl = transcriptEl.querySelector(".empty");
 
 const LANGUAGES = { en: "English", hi: "Hindi" };
 const LANGUAGE_KEY = "language";
+let recording = false;
 let sessionLanguage = "";
 let sessionModel = "";
 let sessionDevice = "";
@@ -12,6 +19,101 @@ let sessionCompute = "";
 let sessionClock = "";
 
 void restoreLanguage();
+void syncState();
+
+// The panel outlives capture, so ask the worker instead of trusting the last message.
+async function syncState() {
+    try {
+        const reply = await chrome.runtime.sendMessage({ target: "background", type: "STATE" });
+        setRecording(Boolean(reply?.capturing));
+        if (reply?.capturing) {
+            // A reopened panel gets no STATUS replay, so ask the capture for the names.
+            const info = await chrome.runtime.sendMessage({ target: "offscreen", type: "INFO" });
+            if (info) showMeta(info);
+        }
+    } catch {
+        // worker asleep: leave the button on Start
+    }
+}
+
+function showMeta({ title = "", course = "" } = {}) {
+    if (title) {
+        videoEl.textContent = title;
+        videoRow.hidden = false;
+    }
+
+    // A course equal to the video name would only repeat the line above.
+    const distinct = Boolean(course) && course.toLowerCase() !== title.toLowerCase();
+    courseEl.textContent = distinct ? course : "";
+    courseRow.hidden = !distinct;
+}
+
+function clearMeta() {
+    videoEl.textContent = "";
+    courseEl.textContent = "";
+    videoRow.hidden = true;
+    courseRow.hidden = true;
+}
+
+function setRecording(on) {
+    recording = on;
+    if (!toggleEl) return;
+    toggleEl.textContent = on ? "Stop" : "Start";
+}
+
+// Reset is only useful once a session has ended; it clears the panel, never the file.
+function setReset(available) {
+    if (resetEl) resetEl.disabled = !available;
+}
+
+resetEl?.addEventListener("click", () => {
+    transcriptEl.replaceChildren();
+    emptyEl = document.createElement("p");
+    emptyEl.className = "empty";
+    emptyEl.textContent = "Play a lecture in this tab, then press Start.";
+    transcriptEl.append(emptyEl);
+    setReset(false);
+});
+
+toggleEl?.addEventListener("click", () => {
+    void toggleCapture();
+});
+
+async function toggleCapture() {
+    toggleEl.disabled = true;
+    try {
+        if (recording) {
+            // The panel is the only place that stops now; flip the label first
+            // so a closed offscreen document cannot leave a dead Stop button.
+            setRecording(false);
+            setReset(true);
+            await chrome.runtime.sendMessage({ target: "offscreen", type: "STOP" });
+            return;
+        }
+
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const reply = await chrome.runtime.sendMessage({
+            target: "background",
+            type: "START",
+            tabId: tab?.id,
+            language: languageEl?.value || "en"
+        });
+
+        if (!reply?.ok) {
+            statusEl.textContent = `Error: ${reply?.error || "could not start"}`;
+            return;
+        }
+
+        setRecording(true);
+        setReset(false);
+        statusEl.textContent = "Starting…";
+    } catch (error) {
+        // Chrome refuses tabs it was never invoked on; say so instead of freezing.
+        statusEl.textContent = `Error: ${error.message || error}`;
+    } finally {
+        toggleEl.disabled = false;
+    }
+}
 
 async function restoreLanguage() {
     try {
@@ -26,8 +128,8 @@ languageEl?.addEventListener("change", () => {
     void saveLanguage(languageEl.value);
 });
 
-// Written straight from the panel: a message hop can drop before the worker wakes,
-// and a lost write means every later start silently runs in English.
+// Written straight from the panel so the selection survives worker eviction;
+// each start also carries the language, so a lost write cannot change it.
 async function saveLanguage(language) {
     try {
         await chrome.storage.session.set({ [LANGUAGE_KEY]: language });
@@ -47,7 +149,16 @@ chrome.runtime.onMessage.addListener((message) => {
     }
 });
 
-function setStatus({ state, title, message, language, model, device, compute, clock }) {
+function setStatus({ state, title, course, message, language, model, device, compute, clock }) {
+    setRecording(state === "recording" || state === "reconnecting");
+    setReset(state !== "recording" && state !== "reconnecting");
+
+    if (state === "recording" || state === "reconnecting") {
+        showMeta({ title, course });
+    } else {
+        clearMeta();
+    }
+
     if (language) sessionLanguage = language;
     if (model) sessionModel = model;
     if (device) sessionDevice = device;
@@ -55,7 +166,7 @@ function setStatus({ state, title, message, language, model, device, compute, cl
     if (clock) sessionClock = clock;
 
     if (state === "recording") {
-        statusEl.textContent = recordingLabel(title);
+        statusEl.textContent = recordingLabel();
     } else if (state === "reconnecting") {
         statusEl.textContent = "Reconnecting…";
     } else if (state === "error") {
@@ -75,9 +186,9 @@ function setStatus({ state, title, message, language, model, device, compute, cl
     }
 }
 
-function recordingLabel(title) {
+function recordingLabel() {
     if (!sessionLanguage || !sessionModel) {
-        return title ? `Recording: ${title}` : "Recording";
+        return "Recording";
     }
 
     const chosen = languageEl?.value;

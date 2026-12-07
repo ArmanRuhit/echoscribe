@@ -52,8 +52,8 @@ chrome://extensions  or  brave://extensions
 Developer mode -> Load unpacked -> select the extension/ directory
 ```
 
-4. Open a lecture, click the EchoScribe icon, and keep the side panel visible.
-5. Click the icon again to stop. The transcript is in `~/EchoScribe/transcripts/`.
+4. Open a lecture and click the EchoScribe icon to open the side panel.
+5. Press Start (pick a language first if it is not English) and press Stop to finish. The transcript is in `~/EchoScribe/transcripts/<course>/<video>/`. Reset clears the panel once a session has ended; it never touches the file.
 
 ## Configuration
 

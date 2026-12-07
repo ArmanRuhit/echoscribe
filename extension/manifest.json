@@ -12,7 +12,7 @@
         "default_path": "sidepanel.html"
     },
     "action": {
-        "default_title": "EchoScribe: start live transcript"
+        "default_title": "EchoScribe: open the transcript panel"
     },
     "content_security_policy": {
         "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:8765"

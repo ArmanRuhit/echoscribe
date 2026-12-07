@@ -25,7 +25,7 @@ Installed globally: `ponytail`, `caveman`, `caveman-review`, `caveman-commit`.
 
 MVP:
 
-- Toolbar click starts and stops live transcription of the active tab.
+- Toolbar click only opens the side panel; Start, Stop, and Reset live in the panel.
 - Capture tab audio only; keep the lecture audible.
 - Stream 16 kHz mono PCM to a local Whisper server over WebSocket.
 - Append transcript segments to a local `.md` file while the lecture plays.
@@ -63,13 +63,13 @@ Why this shape:
 
 - Chrome and Brave have no reliable built-in long-form speech-to-text. The Web Speech API is unreliable in Brave, stops on silence, and sends audio to Google.
 - A local `faster-whisper` server is accurate, offline after the model download, and keeps lecture audio on the machine.
-- An MV3 service worker has no DOM, so capture and audio processing run in an offscreen document.
+- An MV3 service worker has no DOM, so capture and audio processing run in an offscreen document. Offscreen documents only get `chrome.runtime`, so session state lives in the worker or the panel, and the panel asks the document for the names.
 - A side panel stays open while the lecture plays; a popup closes as soon as focus returns to the page.
 - The server writes the transcript file and flushes each segment, so the file is live even if the browser closes.
 
 Pipeline:
 
-1. Toolbar click gets the active tab.
+1. Panel Start gets the active tab.
 2. `chrome.tabCapture.getMediaStreamId({ targetTabId })` creates a stream ID.
 3. The service worker creates the offscreen document if missing.
 4. The offscreen document calls `getUserMedia` with `chromeMediaSource: "tab"`.
@@ -84,7 +84,7 @@ Latency: about 2 to 5 seconds behind the speaker on CPU. A GPU keeps up with rea
 Protocol:
 
 ```text
-client -> server: {"type":"start","sessionId":"...","title":"...","url":"...","sampleRate":16000,"language":"hi"}
+client -> server: {"type":"start","sessionId":"...","title":"...","course":"...","url":"...","sampleRate":16000,"language":"hi"}
 client -> server: {"type":"clock","video":754.2,"audio":61.5,"paused":false,"rate":1.0}
 client -> server: binary Int16 mono PCM frames
 client -> server: {"type":"stop"}
@@ -102,7 +102,9 @@ Device: chosen at server start. `ECHOSCRIBE_DEVICE=cuda` loads the model, transc
 
 Transcript quality: a segment is dropped when `no_speech_prob > 0.6` and `avg_logprob < -0.5`, when `compression_ratio > 2.4`, or when a single word fills 60% of a line of 3+ words. Identical consecutive segments are dropped, timestamps never move backwards, and segments split by a pause under 0.6 s merge into one line. `ECHOSCRIBE_PROMPT` biases decoding toward domain words.
 
-Transcript file: `~/EchoScribe/transcripts/YYYY-MM-DD_HH-MM_<slug>.md`. Header plus `[HH:MM:SS] text`, flushed after every segment.
+Transcript file: `~/EchoScribe/transcripts/<course>/<video>/YYYY-MM-DD_HH-MM-SS.md`; with no distinct course the video folder sits directly under `transcripts/`. Header plus `[HH:MM:SS] text`, flushed after every segment.
+
+Names: at start the panel reads the page. The first `h1` is the video title; the page title, Open Graph title, or JSON-LD `Course` (minus the site brand) is the course. An equal course is dropped, and the course becomes a folder only when it differs. If the page cannot be read, the tab title is the title and no course is set.
 
 Reconnect: the client reuses `sessionId`; the server keeps the session for 10 minutes and appends to the same file. Audio during a disconnect queues for up to 30 seconds; older frames drop first.
 
@@ -155,6 +157,7 @@ One step per turn. Do not start the next step until the test passes.
 - [x] `ECHOSCRIBE_DEVICE=cuda` prints `[verify] 1.0 s ok` and the header records `device cuda/float16`.
 - [x] A missing CUDA library exits with the library name and serves nothing.
 - [x] Capture started at 12:30 writes `[00:12:30]` and the header says `Clock: video`.
+- [ ] A lesson page shows the course and the video name separately, in the panel and in the file header.
 - [x] A 10 s rewind marks the next lines `(replay from HH:MM:SS)`. Origin freeze verified in the harness, not yet on a live rewind.
 
 ## Commands
@@ -170,9 +173,17 @@ uv run python server/transcribe_server.py
 
 `uv run` uses the project `.venv`; no activation needed. Dependencies also live in `pyproject.toml` (which `uv.lock` pins), so `uv run` does not prune them; after editing `server/requirements.txt`, run `uv add -r server/requirements.txt`.
 
+Everyday start on the GPU with the accuracy model:
+
+```bash
+./cuda-large-v3-server.sh
+```
+
+The script pins `ECHOSCRIBE_MODEL=large-v3` and `ECHOSCRIBE_DEVICE=cuda` (shell vars beat `.env`) and `exec`s the server, so Ctrl-C reaches it. It forwards args: `./cuda-large-v3-server.sh --file lecture.mp4` transcribes one file and exits.
+
 Dependency note: pin `av>=16.1,<17`. PyAV 19 removed `metadata_errors`, but `faster-whisper` 1.2.1 still passes it. `av` 16.1.0 is the newest release with standard Python 3.14 wheels.
 
-The first run downloads the model. Default is `small.en`; use `base.en` for speed.
+The first run downloads the model. Default is `small.en`; use `base.en` for speed. A cached model loads without touching the network, so a slow Hugging Face endpoint cannot stall startup; the download happens only when the model is missing.
 
 Load unpacked:
 
