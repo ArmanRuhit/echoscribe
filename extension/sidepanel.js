@@ -2,6 +2,7 @@ const statusEl = document.querySelector("#status");
 const transcriptEl = document.querySelector("#transcript");
 const languageEl = document.querySelector("#language");
 const toggleEl = document.querySelector("#toggle");
+const muteEl = document.querySelector("#mute");
 const resetEl = document.querySelector("#reset");
 const courseRow = document.querySelector("#course-row");
 const videoRow = document.querySelector("#video-row");
@@ -12,6 +13,7 @@ let emptyEl = transcriptEl.querySelector(".empty");
 const LANGUAGES = { en: "English", hi: "Hindi" };
 const LANGUAGE_KEY = "language";
 let recording = false;
+let playbackMuted = false;
 let sessionLanguage = "";
 let sessionModel = "";
 let sessionDevice = "";
@@ -29,7 +31,10 @@ async function syncState() {
         if (reply?.capturing) {
             // A reopened panel gets no STATUS replay, so ask the capture for the names.
             const info = await chrome.runtime.sendMessage({ target: "offscreen", type: "INFO" });
-            if (info) showMeta(info);
+            if (info) {
+                showMeta(info);
+                setPlaybackMuted(Boolean(info.muted));
+            }
         }
     } catch {
         // worker asleep: leave the button on Start
@@ -59,6 +64,30 @@ function setRecording(on) {
     recording = on;
     if (!toggleEl) return;
     toggleEl.textContent = on ? "Stop" : "Start";
+    if (muteEl) muteEl.disabled = !on;
+    if (!on) setPlaybackMuted(false);
+}
+
+function setPlaybackMuted(muted) {
+    playbackMuted = Boolean(muted);
+    if (!muteEl) return;
+    muteEl.textContent = playbackMuted ? "Unmute" : "Mute";
+}
+
+muteEl?.addEventListener("click", () => {
+    void togglePlaybackMute();
+});
+
+async function togglePlaybackMute() {
+    const next = !playbackMuted;
+    setPlaybackMuted(next);
+    try {
+        const reply = await chrome.runtime.sendMessage({ target: "offscreen", type: "MUTE", muted: next });
+        if (reply?.muted != null) setPlaybackMuted(reply.muted);
+    } catch (error) {
+        setPlaybackMuted(!next);
+        console.error(`sendMessage: ${error.message || error}`);
+    }
 }
 
 // Reset is only useful once a session has ended; it clears the panel, never the file.

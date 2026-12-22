@@ -1,5 +1,9 @@
 let audioContext = null;
 let source = null;
+let playbackContext = null;
+let playbackSource = null;
+let playbackGain = null;
+let playbackMuted = false;
 let worklet = null;
 let stream = null;
 let socket = null;
@@ -38,11 +42,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         void stop();
     } else if (message.type === "INFO") {
         // Offscreen documents only get chrome.runtime, so the panel asks here.
-        sendResponse({ title: sessionTitle, course: sessionCourse });
+        sendResponse({ title: sessionTitle, course: sessionCourse, muted: playbackMuted });
+    } else if (message.type === "MUTE") {
+        setPlaybackMuted(message.muted);
+        sendResponse({ muted: playbackMuted });
     } else if (message.type === "VIDEO_CLOCK") {
         sendClock(message);
     }
 });
+
+function setPlaybackMuted(muted) {
+    playbackMuted = Boolean(muted);
+    if (playbackGain) playbackGain.gain.value = playbackMuted ? 0 : 1;
+}
 
 async function start({ streamId, title, course, url, language }) {
     sessionId = crypto.randomUUID();
@@ -56,6 +68,7 @@ async function start({ streamId, title, course, url, language }) {
     sessionClock = "";
     stopping = false;
     readySeen = false;
+    setPlaybackMuted(false);
     reconnectDelay = 1000;
     samplesSent = 0;
     droppedFrames = 0;
@@ -71,11 +84,18 @@ async function start({ streamId, title, course, url, language }) {
         video: false
     });
 
+    // Native-rate playback keeps stereo and full fidelity; capture uses its own 16 kHz context.
+    playbackContext = new AudioContext();
+    await playbackContext.resume();
+    playbackSource = playbackContext.createMediaStreamSource(stream);
+    playbackGain = playbackContext.createGain();
+    playbackGain.gain.value = playbackMuted ? 0 : 1;
+    playbackSource.connect(playbackGain);
+    playbackGain.connect(playbackContext.destination);
+
     audioContext = new AudioContext({ sampleRate: 16000 });
     await audioContext.resume();
-
     source = audioContext.createMediaStreamSource(stream);
-    source.connect(audioContext.destination); // keep the lecture audible
 
     const track = stream.getAudioTracks()[0];
     track.addEventListener("ended", () => {
@@ -280,6 +300,8 @@ async function stop(reason = {}) {
 
     worklet?.disconnect();
     source?.disconnect();
+    playbackGain?.disconnect();
+    playbackSource?.disconnect();
     stream?.getTracks().forEach((track) => track.stop());
 
     if (socket) {
@@ -295,9 +317,10 @@ async function stop(reason = {}) {
 
     socketOpen = false;
 
-    if (audioContext) {
+    for (const context of [audioContext, playbackContext]) {
+        if (!context) continue;
         try {
-            await audioContext.close();
+            await context.close();
         } catch {
             // already closed
         }
@@ -306,6 +329,10 @@ async function stop(reason = {}) {
     worklet = null;
     source = null;
     audioContext = null;
+    playbackGain = null;
+    playbackSource = null;
+    playbackContext = null;
+    playbackMuted = false;
     stream = null;
 
     const isError = reason.type === "ERROR";
