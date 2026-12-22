@@ -3,6 +3,7 @@ const transcriptEl = document.querySelector("#transcript");
 const languageEl = document.querySelector("#language");
 const toggleEl = document.querySelector("#toggle");
 const muteEl = document.querySelector("#mute");
+const autoResumeEl = document.querySelector("#auto-resume");
 const resetEl = document.querySelector("#reset");
 const courseRow = document.querySelector("#course-row");
 const videoRow = document.querySelector("#video-row");
@@ -12,29 +13,66 @@ let emptyEl = transcriptEl.querySelector(".empty");
 
 const LANGUAGES = { en: "English", hi: "Hindi" };
 const LANGUAGE_KEY = "language";
+const AUTO_RESUME_KEY = "autoResume";
 let recording = false;
 let playbackMuted = false;
+let autoResumeOn = true;
+let panelTabId = null;
+let panelWindowId = null;
+let capturePending = false;
 let sessionLanguage = "";
 let sessionModel = "";
 let sessionDevice = "";
 let sessionCompute = "";
 let sessionClock = "";
 
-void restoreLanguage();
-void syncState();
+void initPanel();
+
+async function initPanel() {
+    await Promise.all([restoreLanguage(), restoreAutoResume()]);
+    try {
+        const tab = await currentWindowTab();
+        if (tab && panelTabId == null) {
+            panelTabId = tab.id;
+            panelWindowId = tab.windowId;
+        }
+    } catch (error) {
+        console.error(`tabs.query: ${error.message || error}`);
+    }
+    await syncState();
+}
+
+async function currentWindowTab() {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tab || null;
+}
 
 // The panel outlives capture, so ask the worker instead of trusting the last message.
 async function syncState() {
     try {
-        const reply = await chrome.runtime.sendMessage({ target: "background", type: "STATE" });
+        const tabId = panelTabId;
+        if (tabId == null || capturePending) return;
+        const reply = await chrome.runtime.sendMessage({
+            target: "background",
+            type: "STATE",
+            tabId
+        });
+        if (panelTabId !== tabId || capturePending) return;
         setRecording(Boolean(reply?.capturing));
         if (reply?.capturing) {
             // A reopened panel gets no STATUS replay, so ask the capture for the names.
-            const info = await chrome.runtime.sendMessage({ target: "offscreen", type: "INFO" });
-            if (info) {
+            const info = await chrome.runtime.sendMessage({
+                target: "offscreen",
+                type: "INFO",
+                tabId
+            });
+            if (info && panelTabId === tabId) {
                 showMeta(info);
                 setPlaybackMuted(Boolean(info.muted));
             }
+        } else {
+            clearMeta();
+            setPlaybackMuted(false);
         }
     } catch {
         // worker asleep: leave the button on Start
@@ -74,6 +112,27 @@ function setPlaybackMuted(muted) {
     muteEl.textContent = playbackMuted ? "Unmute" : "Mute";
 }
 
+function resetTranscript() {
+    transcriptEl.replaceChildren();
+    emptyEl = document.createElement("p");
+    emptyEl.className = "empty";
+    emptyEl.textContent = "Play a lecture in this tab, then press Start.";
+    transcriptEl.append(emptyEl);
+}
+
+function resetView() {
+    resetTranscript();
+    clearMeta();
+    setRecording(false);
+    setReset(false);
+    sessionLanguage = "";
+    sessionModel = "";
+    sessionDevice = "";
+    sessionCompute = "";
+    sessionClock = "";
+    statusEl.textContent = "Idle";
+}
+
 muteEl?.addEventListener("click", () => {
     void togglePlaybackMute();
 });
@@ -82,11 +141,66 @@ async function togglePlaybackMute() {
     const next = !playbackMuted;
     setPlaybackMuted(next);
     try {
-        const reply = await chrome.runtime.sendMessage({ target: "offscreen", type: "MUTE", muted: next });
+        const tabId = panelTabId ?? (await currentWindowTab())?.id;
+        if (tabId == null) throw new Error("No active tab");
+        const reply = await chrome.runtime.sendMessage({
+            target: "offscreen",
+            type: "MUTE",
+            tabId,
+            muted: next
+        });
         if (reply?.muted != null) setPlaybackMuted(reply.muted);
     } catch (error) {
         setPlaybackMuted(!next);
         console.error(`sendMessage: ${error.message || error}`);
+    }
+}
+
+function setAutoResume(enabled) {
+    autoResumeOn = Boolean(enabled);
+    if (!autoResumeEl) return;
+    autoResumeEl.textContent = autoResumeOn ? "Auto-resume: On" : "Auto-resume: Off";
+}
+
+autoResumeEl?.addEventListener("click", () => {
+    void toggleAutoResume();
+});
+
+async function restoreAutoResume() {
+    try {
+        const { autoResume } = await chrome.storage.session.get(AUTO_RESUME_KEY);
+        if (typeof autoResume === "boolean") setAutoResume(autoResume);
+    } catch (error) {
+        console.error(`storage.session.get: ${error.message || error}`);
+    }
+}
+
+async function toggleAutoResume() {
+    const next = !autoResumeOn;
+    if (recording) {
+        try {
+            const tabId = panelTabId ?? (await currentWindowTab())?.id;
+            if (tabId == null) throw new Error("No active tab");
+            const reply = await chrome.tabs.sendMessage(tabId, {
+                target: "clock",
+                type: "AUTO_RESUME",
+                enabled: next
+            });
+            if (reply?.autoResume != null) setAutoResume(reply.autoResume);
+            else setAutoResume(next);
+        } catch (error) {
+            console.error(`tabs.sendMessage: ${error.message || error}`);
+            statusEl.textContent = "Auto-resume toggle failed";
+            return;
+        }
+    } else {
+        setAutoResume(next);
+    }
+
+    try {
+        await chrome.storage.session.set({ [AUTO_RESUME_KEY]: autoResumeOn });
+    } catch (error) {
+        console.error(`storage.session.set: ${error.message || error}`);
     }
 }
 
@@ -96,11 +210,7 @@ function setReset(available) {
 }
 
 resetEl?.addEventListener("click", () => {
-    transcriptEl.replaceChildren();
-    emptyEl = document.createElement("p");
-    emptyEl.className = "empty";
-    emptyEl.textContent = "Play a lecture in this tab, then press Start.";
-    transcriptEl.append(emptyEl);
+    resetTranscript();
     setReset(false);
 });
 
@@ -112,20 +222,30 @@ async function toggleCapture() {
     toggleEl.disabled = true;
     try {
         if (recording) {
+            const tabId = panelTabId ?? (await currentWindowTab())?.id;
+            if (tabId == null) throw new Error("No active tab");
             // The panel is the only place that stops now; flip the label first
             // so a closed offscreen document cannot leave a dead Stop button.
             setRecording(false);
             setReset(true);
-            await chrome.runtime.sendMessage({ target: "offscreen", type: "STOP" });
+            await chrome.runtime.sendMessage({ target: "offscreen", type: "STOP", tabId });
             return;
         }
 
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const tab = await currentWindowTab();
+        if (!tab?.id) throw new Error("No active tab");
+        if (panelTabId !== tab.id) {
+            panelTabId = tab.id;
+            panelWindowId = tab.windowId;
+            resetView();
+        }
+        capturePending = true;
         const reply = await chrome.runtime.sendMessage({
             target: "background",
             type: "START",
-            tabId: tab?.id,
-            language: languageEl?.value || "en"
+            tabId: tab.id,
+            language: languageEl?.value || "en",
+            autoResume: autoResumeOn
         });
 
         if (!reply?.ok) {
@@ -140,6 +260,7 @@ async function toggleCapture() {
         // Chrome refuses tabs it was never invoked on; say so instead of freezing.
         statusEl.textContent = `Error: ${error.message || error}`;
     } finally {
+        capturePending = false;
         toggleEl.disabled = false;
     }
 }
@@ -170,12 +291,20 @@ async function saveLanguage(language) {
 
 chrome.runtime.onMessage.addListener((message) => {
     if (message?.target !== "panel") return;
+    if (message.tabId != null && message.tabId !== panelTabId) return;
 
     if (message.type === "STATUS") {
         setStatus(message);
     } else if (message.type === "SEGMENT") {
         appendSegment(message.start, message.text, message.replayFrom);
     }
+});
+
+chrome.tabs.onActivated?.addListener(({ tabId, windowId }) => {
+    if (panelWindowId == null || windowId !== panelWindowId) return;
+    panelTabId = tabId;
+    resetView();
+    void syncState();
 });
 
 function setStatus({ state, title, course, message, language, model, device, compute, clock }) {

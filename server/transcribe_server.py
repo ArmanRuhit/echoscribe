@@ -248,13 +248,15 @@ class TranscriptWriter:
         header = f"# {safe_title}\n\n"
         if safe_course:
             header += f"Course: {safe_course}\n"
-        path.write_text(
-            header
-            + f"Source: {safe_source}\n"
-            f"Started {writer.started_at.isoformat(timespec='seconds')}\n"
-            f"Language: {language or 'auto'} (model {MODEL_NAME}, device {DEVICE}/{COMPUTE_TYPE})\n",
-            encoding="utf-8",
-        )
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write(
+                header
+                + f"Source: {safe_source}\n"
+                f"Started {writer.started_at.isoformat(timespec='seconds')}\n"
+                f"Language: {language or 'auto'} (model {MODEL_NAME}, device {DEVICE}/{COMPUTE_TYPE})\n"
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
         return writer
 
     def append(
@@ -273,10 +275,14 @@ class TranscriptWriter:
                 handle.write(f"\nClock: {clock}\n\n")
                 self.clock_written = True
             handle.write(f"[{format_ts(stamp)}] {marker}{text.strip()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def note(self, text: str) -> None:
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n{text}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
 def is_speech(segment) -> bool:
     """Drop Whisper's silence hallucination; both signals must agree."""
@@ -629,6 +635,10 @@ async def handle_client(websocket) -> None:
                 elif kind == "clock":
                     if session is not None:
                         session.add_anchor(data)
+                elif kind == "flush":
+                    if session is not None:
+                        await session.flush(websocket)
+                    await websocket.send(json.dumps({"type": "flushed"}))
                 else:
                     await websocket.send(
                         json.dumps({"type": "error", "message": f"unknown type {kind}"})

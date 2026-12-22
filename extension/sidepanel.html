@@ -29,6 +29,7 @@
 
         #bar {
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             gap: 8px;
         }
@@ -54,6 +55,7 @@
         }
 
         #reset,
+        #auto-resume,
         #mute {
             font: inherit;
             font-size: 13px;
@@ -142,6 +144,7 @@
         </label>
         <button id="toggle" type="button">Start</button>
         <button id="mute" type="button" disabled title="Mute playback only; transcription continues">Mute</button>
+        <button id="auto-resume" type="button" title="Resume unintended video pauses">Auto-resume: On</button>
         <button id="reset" type="button" disabled>Reset</button>
     </div>
     <p id="status">Idle</p>

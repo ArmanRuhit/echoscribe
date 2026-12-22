@@ -46,12 +46,12 @@ Not in MVP:
 ```text
 extension/
   manifest.json      MV3, permissions, service worker, action, side panel
-  background.js      click handling, tabCapture, offscreen lifecycle, badge
+  background.js      click handling, per-tab tabCapture, offscreen lifecycle, badges
   offscreen.html     hidden document host
-  offscreen.js       getUserMedia, playback, PCM streaming, cleanup
+  offscreen.js       per-tab sessions: getUserMedia, playback, PCM streaming, cleanup
   pcm-worklet.js     Float32 -> Int16 PCM at 16 kHz
   sidepanel.html     live transcript UI
-  sidepanel.js       renders segments, shows status
+  sidepanel.js       renders the active tab's segments and status
   video-clock.js     reads player position, posts clock readings
 server/
   transcribe_server.py   WebSocket + faster-whisper + Markdown writer
@@ -63,21 +63,23 @@ Why this shape:
 
 - Chrome and Brave have no reliable built-in long-form speech-to-text. The Web Speech API is unreliable in Brave, stops on silence, and sends audio to Google.
 - A local `faster-whisper` server is accurate, offline after the model download, and keeps lecture audio on the machine.
-- An MV3 service worker has no DOM, so capture and audio processing run in an offscreen document. Offscreen documents only get `chrome.runtime`, so session state lives in the worker or the panel, and the panel asks the document for the names.
+- An MV3 service worker has no DOM, so capture and audio processing run in one offscreen document. Offscreen documents only get `chrome.runtime`, so the document keeps a map of per-tab sessions and every panel/worker message names the tab; the panel asks for its tab's names.
 - A side panel stays open while the lecture plays; a popup closes as soon as focus returns to the page.
 - The server writes the transcript file and flushes each segment, so the file is live even if the browser closes.
 
 Pipeline:
 
-1. Panel Start gets the active tab.
+1. Panel Start gets its active tab.
 2. `chrome.tabCapture.getMediaStreamId({ targetTabId })` creates a stream ID.
-3. The service worker creates the offscreen document if missing.
-4. The offscreen document calls `getUserMedia` with `chromeMediaSource: "tab"`.
-5. An `AudioContext` at 16 kHz routes the stream to the speakers and to an `AudioWorklet`.
+3. The service worker creates the shared offscreen document if missing.
+4. The offscreen document creates a session for that tab and calls `getUserMedia` with `chromeMediaSource: "tab"`.
+5. Each session routes the stream to native-rate stereo playback and a 16 kHz `AudioWorklet`.
 6. The worklet downmixes all input channels to mono, converts Float32 samples to Int16 PCM, and posts ~100 ms frames.
-7. The offscreen document sends binary frames to `ws://127.0.0.1:8765`.
+7. The session sends binary frames to `ws://127.0.0.1:8765` on its own WebSocket.
 8. The server buffers ~5-second windows, transcribes with `faster-whisper`, appends text to Markdown, and sends each segment back.
-9. The side panel appends the segment. Stop closes the socket, tracks, context, and offscreen document; the server finalizes the file.
+9. The matching side panel appends the segment. Stop closes only that tab's session; the offscreen document closes when the last session stops.
+
+Sessions: one per tab, keyed by `tabId` inside the shared offscreen document. Badges, clocks, mute, status, and panels are scoped to that tab. Other tabs keep recording when one stops or errors.
 
 Latency: about 2 to 5 seconds behind the speaker on CPU. A GPU keeps up with real time, so the lag stops growing. This is near-live, not word-by-word captions.
 
@@ -87,10 +89,12 @@ Protocol:
 client -> server: {"type":"start","sessionId":"...","title":"...","course":"...","url":"...","sampleRate":16000,"language":"hi"}
 client -> server: {"type":"clock","video":754.2,"audio":61.5,"paused":false,"rate":1.0}
 client -> server: binary Int16 mono PCM frames
+client -> server: {"type":"flush"}
 client -> server: {"type":"stop"}
 
 server -> client: {"type":"ready","model":"small","language":"hi","device":"cuda","compute":"float16","clock":"pending","sessionId":"...","resumed":false}
 server -> client: {"type":"segment","start":12.3,"end":16.8,"text":"...","clock":"video","video":754.2}
+server -> client: {"type":"flushed"}
 server -> client: {"type":"error","code":"unsupported_language","message":"..."}
 ```
 
@@ -102,7 +106,7 @@ Device: chosen at server start. `ECHOSCRIBE_DEVICE=cuda` loads the model, transc
 
 Transcript quality: a segment is dropped when `no_speech_prob > 0.6` and `avg_logprob < -0.5`, when `compression_ratio > 2.4`, or when a single word fills 60% of a line of 3+ words. Identical consecutive segments are dropped, timestamps never move backwards, and segments split by a pause under 0.6 s merge into one line. `ECHOSCRIBE_PROMPT` biases decoding toward domain words.
 
-Transcript file: `~/EchoScribe/transcripts/<course>/<video>/YYYY-MM-DD_HH-MM-SS.md`; with no distinct course the video folder sits directly under `transcripts/`. Header plus `[HH:MM:SS] text`, flushed after every segment.
+Transcript file: `~/EchoScribe/transcripts/<course>/<video>/YYYY-MM-DD_HH-MM-SS.md`; with no distinct course the video folder sits directly under `transcripts/`. Header plus `[HH:MM:SS] text`, flushed and fsynced after every segment. `VIDEO_ENDED` flushes the trailing buffer after 300 ms.
 
 Names: at start the panel reads the page. The first `h1` is the video title; the page title, Open Graph title, or JSON-LD `Course` (minus the site brand) is the course. An equal course is dropped, and the course becomes a folder only when it differs. If the page cannot be read, the tab title is the title and no course is set.
 
@@ -159,6 +163,7 @@ One step per turn. Do not start the next step until the test passes.
 - [x] Capture started at 12:30 writes `[00:12:30]` and the header says `Clock: video`.
 - [ ] A lesson page shows the course and the video name separately, in the panel and in the file header.
 - [x] A 10 s rewind marks the next lines `(replay from HH:MM:SS)`. Origin freeze verified in the harness, not yet on a live rewind.
+- [ ] Two tabs in separate windows transcribe at the same time to separate files; stopping one keeps the other running.
 
 ## Commands
 
@@ -217,12 +222,12 @@ Config:
 - Review nits: apply directly and list changed files. Bugs and risks still need a diff or explicit apply.
 - Plain JavaScript, ES modules, 2-space indent, semicolons.
 - `async/await`; no callback style when a promise exists.
-- One transcription session at a time. Close the socket, tracks, and context in `finally`.
+- Each tab has at most one session; close its own socket, tracks, and contexts on stop, and leave other tabs alone.
 - Comments: one line, explain why. No section banners. Follow `i-have-adhd`.
 - Errors: log the API name and message; show `ERR`; never swallow.
 - Server binds `127.0.0.1` only.
 - Audio stays in memory and is discarded. Never write it to disk by default.
-- Append and flush the transcript after every segment.
+- Append, flush, and fsync the transcript after every segment.
 - No secrets, remote code, analytics, or cloud calls.
 
 ## Safety

@@ -1,18 +1,84 @@
 const OFFSCREEN_URL = "offscreen.html";
+const errorBadgeTimers = new Map();
+let offscreenCreation = null;
 
-async function clearSession(badge = "") {
-    await chrome.action.setBadgeText({ text: badge });
-    try {
-        await chrome.runtime.sendMessage({ target: "clock", type: "CLOCK_STOP" });
-    } catch {
-        // no reporter in the tab
+async function ensureOffscreen() {
+    if (await chrome.offscreen.hasDocument()) return;
+    if (!offscreenCreation) {
+        offscreenCreation = chrome.offscreen
+            .createDocument({
+                url: OFFSCREEN_URL,
+                reasons: [chrome.offscreen.Reason.USER_MEDIA],
+                justification: "Capture tab audio for live transcription"
+            })
+            .catch(async (error) => {
+                if (!(await chrome.offscreen.hasDocument())) throw error;
+            })
+            .finally(() => {
+                offscreenCreation = null;
+            });
     }
-    if (await chrome.offscreen.hasDocument()) {
+    await offscreenCreation;
+}
+
+async function isTabCapturing(tabId) {
+    if (tabId == null) return false;
+    try {
+        if (!(await chrome.offscreen.hasDocument())) return false;
+        const reply = await chrome.runtime.sendMessage({
+            target: "offscreen",
+            type: "STATE",
+            tabId
+        });
+        return Boolean(reply?.capturing);
+    } catch {
+        return false;
+    }
+}
+
+async function offscreenSessionCount() {
+    try {
+        if (!(await chrome.offscreen.hasDocument())) return 0;
+        const reply = await chrome.runtime.sendMessage({ target: "offscreen", type: "STATE" });
+        return Number(reply?.count) || 0;
+    } catch {
+        return 0;
+    }
+}
+
+function clearErrorBadgeTimer(tabId) {
+    const timer = errorBadgeTimers.get(tabId);
+    if (timer) {
+        clearTimeout(timer);
+        errorBadgeTimers.delete(tabId);
+    }
+}
+
+async function clearSession(tabId, badge = "") {
+    if (tabId != null) {
+        try {
+            await chrome.action.setBadgeText({ text: badge, tabId });
+        } catch {
+            // tab was closed
+        }
+        try {
+            await chrome.tabs.sendMessage(tabId, { target: "clock", type: "CLOCK_STOP" });
+        } catch {
+            // no reporter in the tab
+        }
+    }
+
+    if ((await offscreenSessionCount()) === 0 && (await chrome.offscreen.hasDocument())) {
         await chrome.offscreen.closeDocument().catch(() => {});
     }
 
-    if (badge === "ERR") {
-        setTimeout(() => chrome.action.setBadgeText({ text: "" }), 3000);
+    if (badge === "ERR" && tabId != null) {
+        clearErrorBadgeTimer(tabId);
+        const timer = setTimeout(() => {
+            errorBadgeTimers.delete(tabId);
+            void chrome.action.setBadgeText({ text: "", tabId }).catch(() => {});
+        }, 3000);
+        errorBadgeTimers.set(tabId, timer);
     }
 }
 
@@ -68,16 +134,15 @@ function readPageInfo() {
     };
 }
 
-async function beginSession(tab, language) {
-    // A second start would fight the live capture for the only offscreen document.
-    if (await chrome.offscreen.hasDocument()) throw new Error("Capture is already running");
+async function beginSession(tab, language, autoResume) {
     if (!tab?.id) throw new Error("No active tab id");
+    if (await isTabCapturing(tab.id)) {
+        const error = new Error("Capture is already running in this tab");
+        error.keepSession = true;
+        throw error;
+    }
 
-    await chrome.offscreen.createDocument({
-        url: OFFSCREEN_URL,
-        reasons: [chrome.offscreen.Reason.USER_MEDIA],
-        justification: "Capture tab audio for live transcription"
-    });
+    await ensureOffscreen();
 
     const streamId = await chrome.tabCapture.getMediaStreamId({
         targetTabId: tab.id
@@ -93,6 +158,16 @@ async function beginSession(tab, language) {
         console.warn(`executeScript: ${error.message}`);
     }
 
+    try {
+        await chrome.tabs.sendMessage(tab.id, {
+            target: "clock",
+            type: "AUTO_RESUME",
+            enabled: autoResume !== false
+        });
+    } catch (error) {
+        console.warn(`tabs.sendMessage: ${error.message}`);
+    }
+
     // Page headings beat the tab title, which often names the course only.
     let page = {};
     try {
@@ -105,44 +180,59 @@ async function beginSession(tab, language) {
         console.warn(`executeScript: ${error.message}`);
     }
 
-    await chrome.runtime.sendMessage({
+    const reply = await chrome.runtime.sendMessage({
         target: "offscreen",
         type: "START",
+        tabId: tab.id,
         streamId,
         title: page.title || tab.title || "Lecture",
         course: page.course || "",
         url: tab.url || "",
         language: language || "en"
     });
+    if (!reply?.ok) {
+        const error = new Error(reply?.error || "Could not start capture");
+        error.keepSession = Boolean(reply?.error?.includes("already running"));
+        throw error;
+    }
 
-    await chrome.action.setBadgeBackgroundColor({ color: "#c62828" });
-    await chrome.action.setBadgeText({ text: "REC" });
+    clearErrorBadgeTimer(tab.id);
+    await chrome.action.setBadgeBackgroundColor({ color: "#c62828", tabId: tab.id });
+    await chrome.action.setBadgeText({ text: "REC", tabId: tab.id });
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.target !== "background") return;
 
     if (message.type === "STOPPED") {
-        void clearSession();
+        void clearSession(message.tabId);
     } else if (message.type === "ERROR") {
         console.error("EchoScribe capture error:", message.message);
-        void clearSession("ERR");
+        void clearSession(message.tabId, "ERR");
     } else if (message.type === "STATE") {
-        void chrome.offscreen.hasDocument().then((capturing) => sendResponse({ capturing }));
+        void isTabCapturing(message.tabId).then((capturing) => sendResponse({ capturing }));
         return true;
     } else if (message.type === "START") {
         // The panel names the tab and the language.
         void chrome.tabs
             .get(message.tabId)
-            .then((tab) => beginSession(tab, message.language))
+            .then((tab) => beginSession(tab, message.language, message.autoResume))
             .then(() => sendResponse({ ok: true }))
             .catch(async (error) => {
                 console.error("EchoScribe start failed:", error);
-                await clearSession("ERR");
+                if (!error.keepSession) await clearSession(message.tabId, "ERR");
                 sendResponse({ ok: false, error: error.message || String(error) });
             });
         return true;
     }
+});
+
+// A new tab must not inherit the panel: Start needs an icon click on that tab anyway.
+chrome.tabs.onCreated.addListener((tab) => {
+    if (tab.windowId == null || typeof chrome.sidePanel?.close !== "function") return;
+    void chrome.sidePanel.close({ windowId: tab.windowId }).catch(() => {
+        // already closed
+    });
 });
 
 // The icon is only a door: capture starts and stops from the panel.
