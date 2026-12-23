@@ -18,7 +18,6 @@ let recording = false;
 let playbackMuted = false;
 let autoResumeOn = true;
 let panelTabId = null;
-let panelWindowId = null;
 let capturePending = false;
 let sessionLanguage = "";
 let sessionModel = "";
@@ -34,7 +33,6 @@ async function initPanel() {
         const tab = await currentWindowTab();
         if (tab && panelTabId == null) {
             panelTabId = tab.id;
-            panelWindowId = tab.windowId;
         }
     } catch (error) {
         console.error(`tabs.query: ${error.message || error}`);
@@ -236,7 +234,6 @@ async function toggleCapture() {
         if (!tab?.id) throw new Error("No active tab");
         if (panelTabId !== tab.id) {
             panelTabId = tab.id;
-            panelWindowId = tab.windowId;
             resetView();
         }
         capturePending = true;
@@ -300,14 +297,11 @@ chrome.runtime.onMessage.addListener((message) => {
     }
 });
 
-chrome.tabs.onActivated?.addListener(({ tabId, windowId }) => {
-    if (panelWindowId == null || windowId !== panelWindowId) return;
-    panelTabId = tabId;
-    resetView();
-    void syncState();
-});
-
-function setStatus({ state, title, course, message, language, model, device, compute, clock }) {
+function setStatus({ state, title, course, message, language, model, device, compute, clock, reset }) {
+    if (reset) {
+        resetTranscript();
+        setReset(false);
+    }
     setRecording(state === "recording" || state === "reconnecting");
     setReset(state !== "recording" && state !== "reconnecting");
 

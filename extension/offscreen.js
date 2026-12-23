@@ -31,6 +31,7 @@ class Session {
         this.reconnectDelay = 1000;
         this.flushTimer = null;
         this.flushOnConnect = false;
+        this.resetPanelOnReady = false;
         this.samplesSent = 0;
         this.droppedFrames = 0;
         this.pending = [];
@@ -133,7 +134,7 @@ class Session {
                     language: this.language
                 })
             );
-            for (const chunk of this.pending.splice(0)) socket.send(chunk);
+            for (const chunk of this.pending.splice(0)) this.sendChunk(chunk);
             if (this.flushOnConnect) {
                 this.flushOnConnect = false;
                 this.sendFlush();
@@ -168,9 +169,12 @@ class Session {
                     return;
                 }
                 if (this.stopping) return;
+                const reset = this.resetPanelOnReady;
+                this.resetPanelOnReady = false;
                 sendPanel(this.tabId, {
                     type: "STATUS",
                     state: "recording",
+                    reset,
                     title: this.title,
                     course: this.course,
                     language: this.language,
@@ -299,6 +303,50 @@ class Session {
             this.flushTimer = null;
             this.sendFlush();
         }, FLUSH_DELAY_MS);
+    }
+
+    rotate({ title, course, url }) {
+        if (this.stopping) return;
+
+        const oldSocket = this.socket;
+        this.socket = null;
+        this.socketOpen = false;
+        this.readySeen = false;
+
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.flushTimer) {
+            clearTimeout(this.flushTimer);
+            this.flushTimer = null;
+        }
+        this.flushOnConnect = false;
+        this.reconnectDelay = 1000;
+
+        this.title = title || this.title;
+        this.course = course ?? this.course;
+        this.url = url || this.url;
+        this.sessionId = crypto.randomUUID();
+        this.clock = "pending";
+        this.pending = [];
+        this.samplesSent = 0;
+        this.droppedFrames = 0;
+        this.resetPanelOnReady = true;
+
+        if (oldSocket) {
+            if (oldSocket.readyState === WebSocket.OPEN) {
+                try {
+                    oldSocket.send(JSON.stringify({ type: "stop" }));
+                } catch {
+                    // socket closed mid-send
+                }
+            }
+            oldSocket.close();
+        }
+
+        console.log(`EchoScribe rotating session for tab ${this.tabId}: ${this.title}`);
+        this.connectSocket();
     }
 
     sendPcm(buffer) {
@@ -448,5 +496,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } else if (message.type === "VIDEO_ENDED") {
         if (tabId == null) return;
         sessions.get(tabId)?.onVideoEnded();
+    } else if (message.type === "ROTATE") {
+        if (tabId == null) return;
+        sessions.get(tabId)?.rotate(message);
     }
 });

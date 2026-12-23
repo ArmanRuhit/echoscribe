@@ -201,7 +201,40 @@ async function beginSession(tab, language, autoResume) {
     await chrome.action.setBadgeText({ text: "REC", tabId: tab.id });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+async function handleVideoChanged(tab) {
+    if (!tab?.id || !(await isTabCapturing(tab.id))) return;
+
+    let page = {};
+    try {
+        const [info] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: readPageInfo
+        });
+        page = info?.result || {};
+    } catch (error) {
+        console.warn(`executeScript: ${error.message}`);
+    }
+
+    let current = tab;
+    try {
+        current = await chrome.tabs.get(tab.id);
+    } catch {
+        // tab closed before the new lesson metadata was read
+    }
+
+    await chrome.runtime
+        .sendMessage({
+            target: "offscreen",
+            type: "ROTATE",
+            tabId: tab.id,
+            title: page.title || current.title || "Lecture",
+            course: page.course || "",
+            url: current.url || tab.url || ""
+        })
+        .catch(() => {});
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target !== "background") return;
 
     if (message.type === "STOPPED") {
@@ -212,6 +245,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     } else if (message.type === "STATE") {
         void isTabCapturing(message.tabId).then((capturing) => sendResponse({ capturing }));
         return true;
+    } else if (message.type === "VIDEO_CHANGED") {
+        void handleVideoChanged(sender.tab);
     } else if (message.type === "START") {
         // The panel names the tab and the language.
         void chrome.tabs
@@ -227,16 +262,53 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
 });
 
-// A new tab must not inherit the panel: Start needs an icon click on that tab anyway.
-chrome.tabs.onCreated.addListener((tab) => {
-    if (tab.windowId == null || typeof chrome.sidePanel?.close !== "function") return;
-    void chrome.sidePanel.close({ windowId: tab.windowId }).catch(() => {
-        // already closed
+const PANEL_PATH = "sidepanel.html";
+
+async function configureTabPanel(tabId, enabled) {
+    if (tabId == null || !chrome.sidePanel?.setOptions) return;
+    try {
+        const options = enabled
+            ? { tabId, path: PANEL_PATH, enabled: true }
+            : { tabId, enabled: false };
+        await chrome.sidePanel.setOptions(options);
+    } catch (error) {
+        console.warn(`sidePanel.setOptions: ${error.message || error}`);
+    }
+}
+
+async function disableExistingTabPanels() {
+    try {
+        const tabs = await chrome.tabs.query({});
+        await Promise.all(tabs.map((tab) => configureTabPanel(tab.id, false)));
+    } catch (error) {
+        console.warn(`tabs.query: ${error.message || error}`);
+    }
+}
+
+// Panels are opt-in per tab; new tabs must not inherit an open panel.
+if (chrome.sidePanel?.setOptions) {
+    void chrome.sidePanel.setOptions({ enabled: false }).catch((error) => {
+        console.warn(`sidePanel.setOptions: ${error.message || error}`);
     });
+}
+chrome.runtime.onInstalled?.addListener(() => {
+    void disableExistingTabPanels();
+});
+chrome.runtime.onStartup?.addListener(() => {
+    void disableExistingTabPanels();
+});
+chrome.tabs.onCreated.addListener((tab) => {
+    void configureTabPanel(tab.id, false);
 });
 
 // The icon is only a door: capture starts and stops from the panel.
 chrome.action.onClicked.addListener((tab) => {
     if (!tab.id || !chrome.sidePanel?.open) return;
-    void chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+    // Both calls must stay synchronous: Chrome drops the user gesture after an await.
+    if (chrome.sidePanel.setOptions) {
+        void configureTabPanel(tab.id, true);
+    }
+    chrome.sidePanel.open({ tabId: tab.id }).catch((error) => {
+        console.warn(`sidePanel.open: ${error.message || error}`);
+    });
 });

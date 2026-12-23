@@ -15,6 +15,9 @@
     let lastUserInput = -Infinity;
     let autoResume = true;
     let activePlayer = null;
+    let waitingForNextVideo = false;
+    let endedPlayer = null;
+    let endedSource = "";
 
     function markUserInput() {
         lastUserInput = performance.now();
@@ -54,10 +57,17 @@
         resumeTimers.add(resumeTimer);
     }
 
+    function playerSource(player) {
+        return player.currentSrc || player.src || "";
+    }
+
     function onEnded(event) {
         const player = event.currentTarget;
         if (!player.ended || (player !== activePlayer && player !== pickPlayer())) return;
         activePlayer = null;
+        waitingForNextVideo = true;
+        endedPlayer = player;
+        endedSource = playerSource(player);
         try {
             void chrome.runtime
                 .sendMessage({ target: "offscreen", type: "VIDEO_ENDED" })
@@ -65,6 +75,47 @@
         } catch {
             stop();
         }
+    }
+
+    function nextVideoPlayer() {
+        if (!waitingForNextVideo) return null;
+        for (const player of document.querySelectorAll("video, audio")) {
+            if (player.readyState < 1 || player.ended) continue;
+            if (player === endedPlayer && playerSource(player) === endedSource && player.currentTime > 2) {
+                continue;
+            }
+            return player;
+        }
+        return null;
+    }
+
+    function onNextVideo(player) {
+        waitingForNextVideo = false;
+        endedPlayer = null;
+        endedSource = "";
+        activePlayer = player;
+        previous.position = -1;
+        previous.paused = null;
+        previous.rate = null;
+
+        try {
+            void chrome.runtime
+                .sendMessage({ target: "background", type: "VIDEO_CHANGED" })
+                .catch(() => {});
+        } catch {
+            stop();
+            return;
+        }
+
+        if (!autoResume || !player.paused || player.ended) return;
+        const resumeTimer = setTimeout(() => {
+            resumeTimers.delete(resumeTimer);
+            if (!autoResume || !player.isConnected || player.ended || !player.paused) return;
+            void player.play().catch((error) => {
+                console.warn(`videoClock next play failed: ${error.message || error}`);
+            });
+        }, RESUME_DELAY_MS);
+        resumeTimers.add(resumeTimer);
     }
 
     function instrument(player) {
@@ -78,7 +129,9 @@
         const players = [...document.querySelectorAll("video, audio")];
         return (
             players.find((el) => !el.paused && !el.ended && el.readyState > 0) ||
+            players.find((el) => el.tagName === "VIDEO" && !el.ended) ||
             players.find((el) => el.tagName === "VIDEO") ||
+            players.find((el) => !el.ended) ||
             players[0] ||
             null
         );
@@ -125,6 +178,9 @@
         }
         trackedPlayers.clear();
         activePlayer = null;
+        waitingForNextVideo = false;
+        endedPlayer = null;
+        endedSource = "";
         for (const [type, handler] of inputListeners) window.removeEventListener(type, handler, true);
         chrome.runtime.onMessage.removeListener(onMessage);
         delete window[KEY];
@@ -132,6 +188,8 @@
 
     function tick() {
         for (const player of document.querySelectorAll("video, audio")) instrument(player);
+        const nextPlayer = nextVideoPlayer();
+        if (nextPlayer) onNextVideo(nextPlayer);
         const sample = reading();
         if (!sample) return;
         try {
